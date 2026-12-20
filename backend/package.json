@@ -1,0 +1,19 @@
+{
+  "name": "medicare-ai-backend",
+  "private": true,
+  "version": "1.0.0",
+  "type": "module",
+  "description": "MediCare AI Secure Backend API (Express + Gemini AI + OpenFDA + RxNorm + Maps)",
+  "scripts": {
+    "dev": "node --watch index.js",
+    "start": "node index.js"
+  },
+  "dependencies": {
+    "@google/generative-ai": "^0.21.0",
+    "cors": "^2.8.5",
+    "dotenv": "^16.4.5",
+    "express": "^4.21.1",
+    "express-rate-limit": "^7.4.1",
+    "helmet": "^8.0.0"
+  }
+}
