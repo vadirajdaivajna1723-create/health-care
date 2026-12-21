@@ -4,13 +4,21 @@ const API_BASE_URL =
 
 async function request(url, options = {}) {
   const fullUrl = `${API_BASE_URL}${url}`;
-  const res = await fetch(fullUrl, {
-    headers: {
-      'Content-Type': 'application/json',
-      ...(options.headers || {}),
-    },
-    ...options,
-  });
+  let res;
+  try {
+    res = await fetch(fullUrl, {
+      headers: {
+        'Content-Type': 'application/json',
+        ...(options.headers || {}),
+      },
+      ...options,
+    });
+  } catch (err) {
+    const target = API_BASE_URL || window.location.origin;
+    throw new Error(
+      `Cannot reach backend (${target}). If Render is waking up from sleep, wait 30s and retry, or check VITE_API_URL and CORS (${err.message}).`
+    );
+  }
 
   const data = await res.json().catch(() => ({}));
   if (!res.ok) {

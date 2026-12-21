@@ -244,25 +244,29 @@ app.use(
     contentSecurityPolicy: false,
   })
 );
-app.use(
-  cors({
-    origin: (origin, callback) => {
-      if (!origin) return callback(null, true);
-      const clean = origin.replace(/\/+$/, '');
-      if (
-        allowedOrigins.includes('*') ||
-        allowedOrigins.includes(clean) ||
-        clean === 'http://localhost:5173' ||
-        clean === 'http://127.0.0.1:5173' ||
-        /^https:\/\/[a-z0-9-]+\.vercel\.app$/i.test(clean)
-      ) {
-        return callback(null, true);
-      }
-      return callback(new Error(`Origin ${origin} not allowed by CORS`));
-    },
-    credentials: false,
-  })
-);
+const corsOptions = {
+  origin: (origin, callback) => {
+    if (!origin) return callback(null, true);
+    const clean = origin.replace(/\/+$/, '');
+    if (
+      allowedOrigins.includes('*') ||
+      allowedOrigins.includes(clean) ||
+      clean === 'http://localhost:5173' ||
+      clean === 'http://127.0.0.1:5173' ||
+      /^https:\/\/([a-z0-9-]+\.)+vercel\.app$/i.test(clean)
+    ) {
+      return callback(null, true);
+    }
+    console.warn(`[CORS Blocked] Origin: ${origin} | Allowed: ${allowedOrigins.join(', ')}`);
+    return callback(new Error(`Origin ${origin} not allowed by CORS`));
+  },
+  methods: ['GET', 'POST', 'OPTIONS'],
+  allowedHeaders: ['Content-Type', 'Authorization'],
+  credentials: false,
+};
+
+app.use(cors(corsOptions));
+app.options('*', cors(corsOptions));
 app.use(express.json({ limit: '10mb' }));
 
 const apiLimiter = rateLimit({
