@@ -233,6 +233,11 @@ async function generateAiVisionOcr({ prompt, mimeType, base64Data }) {
   throw new Error('No AI vision provider configured.');
 }
 
+const allowedOrigins = ALLOWED_ORIGIN.split(',')
+  .map((o) => o.trim().replace(/\/+$/, ''))
+  .filter(Boolean);
+
+app.set('trust proxy', 1);
 app.use(
   helmet({
     crossOriginResourcePolicy: { policy: 'cross-origin' },
@@ -241,7 +246,20 @@ app.use(
 );
 app.use(
   cors({
-    origin: [ALLOWED_ORIGIN, 'http://localhost:5173', 'http://127.0.0.1:5173'],
+    origin: (origin, callback) => {
+      if (!origin) return callback(null, true);
+      const clean = origin.replace(/\/+$/, '');
+      if (
+        allowedOrigins.includes('*') ||
+        allowedOrigins.includes(clean) ||
+        clean === 'http://localhost:5173' ||
+        clean === 'http://127.0.0.1:5173' ||
+        /^https:\/\/[a-z0-9-]+\.vercel\.app$/i.test(clean)
+      ) {
+        return callback(null, true);
+      }
+      return callback(new Error(`Origin ${origin} not allowed by CORS`));
+    },
     credentials: false,
   })
 );

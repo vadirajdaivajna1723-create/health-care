@@ -1,5 +1,10 @@
+const rawApiUrl = (import.meta.env.VITE_API_URL || '').trim().replace(/\/+$/, '').replace(/\/api$/i, '');
+const API_BASE_URL =
+  rawApiUrl && !/^https?:\/\//i.test(rawApiUrl) ? `https://${rawApiUrl}` : rawApiUrl;
+
 async function request(url, options = {}) {
-  const res = await fetch(url, {
+  const fullUrl = `${API_BASE_URL}${url}`;
+  const res = await fetch(fullUrl, {
     headers: {
       'Content-Type': 'application/json',
       ...(options.headers || {}),
