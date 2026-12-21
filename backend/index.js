@@ -16,13 +16,222 @@ const app = express();
 const PORT = Number(process.env.PORT) || 3001;
 const RAW_GEMINI_KEY = process.env.GEMINI_API_KEY?.trim() || '';
 const GEMINI_KEY_IS_URL = /^https?:\/\//i.test(RAW_GEMINI_KEY);
-const GEMINI_API_KEY = GEMINI_KEY_IS_URL ? '' : RAW_GEMINI_KEY;
-const GEMINI_MODEL = process.env.GEMINI_MODEL?.trim() || 'gemini-2.0-flash';
+const GEMINI_KEY_IS_OPENAI = /^sk-/i.test(RAW_GEMINI_KEY);
+const GEMINI_API_KEY = GEMINI_KEY_IS_URL || GEMINI_KEY_IS_OPENAI ? '' : RAW_GEMINI_KEY;
+const GEMINI_MODEL = process.env.GEMINI_MODEL?.trim() || 'gemini-flash-lite-latest';
+const GEMINI_FALLBACK_MODELS = Array.from(
+  new Set([
+    GEMINI_MODEL,
+    'gemini-flash-lite-latest',
+    'gemini-3.5-flash-lite',
+    'gemini-3-flash-preview',
+    'gemini-flash-latest',
+  ])
+);
+const OPENAI_API_KEY =
+  process.env.OPENAI_API_KEY?.trim() || (GEMINI_KEY_IS_OPENAI ? RAW_GEMINI_KEY : '');
+const OPENAI_MODEL = process.env.OPENAI_MODEL?.trim() || 'gpt-4o-mini';
 const OPENFDA_API_KEY = process.env.OPENFDA_API_KEY?.trim() || '';
 const GOOGLE_MAPS_API_KEY = process.env.GOOGLE_MAPS_API_KEY?.trim() || '';
 const ALLOWED_ORIGIN = process.env.ALLOWED_ORIGIN?.trim() || 'http://localhost:5173';
 
 const genAI = GEMINI_API_KEY ? new GoogleGenerativeAI(GEMINI_API_KEY) : null;
+const AI_CONFIGURED = Boolean(genAI || OPENAI_API_KEY);
+const AI_PROVIDER = genAI ? 'gemini' : OPENAI_API_KEY ? 'openai' : null;
+
+function withTimeout(promise, ms, label = 'Request') {
+  return Promise.race([
+    promise,
+    new Promise((_, reject) =>
+      setTimeout(() => {
+        const err = new Error(`${label} timed out after ${ms}ms`);
+        err.status = 504;
+        reject(err);
+      }, ms)
+    ),
+  ]);
+}
+
+function classifyAiError(err) {
+  const msg = String(err?.message || '');
+  const status = err?.status || (msg.match(/\[(\d{3})\s*\]/)?.[1] ? Number(msg.match(/\[(\d{3})\s*\]/)[1]) : 500);
+
+  if (status === 400 && msg.includes('API_KEY_INVALID')) {
+    return {
+      status: 401,
+      retryable: false,
+      userMessage: 'Your Gemini API key is invalid. Check GEMINI_API_KEY in backend/.env and restart.',
+    };
+  }
+  if (status === 401 || status === 403) {
+    return {
+      status: 401,
+      retryable: false,
+      userMessage: 'AI authentication failed. Verify your API key permissions in backend/.env.',
+    };
+  }
+  if (status === 429) {
+    return {
+      status: 429,
+      retryable: true,
+      userMessage: 'AI rate limit or quota reached. Please wait a moment or check your billing/quota.',
+    };
+  }
+  if (status === 404) {
+    return {
+      status: 502,
+      retryable: true,
+      userMessage: 'Configured AI model is unavailable on this API version.',
+    };
+  }
+  if (status === 503 || status === 502 || status === 504) {
+    return {
+      status: 503,
+      retryable: true,
+      userMessage: 'The AI model is temporarily experiencing high demand. Please try again in a few seconds.',
+    };
+  }
+  return {
+    status: 502,
+    retryable: false,
+    userMessage: 'Unable to reach AI service right now. Please check server logs and network access.',
+  };
+}
+
+async function generateAiChatReply({ systemInstruction, history = [], userMessage }) {
+  const safeHistory = Array.isArray(history)
+    ? history
+        .slice(-8)
+        .filter((h) => h && typeof h.content === 'string' && h.content.trim())
+    : [];
+
+  if (genAI) {
+    let lastErr = null;
+    for (const modelName of GEMINI_FALLBACK_MODELS) {
+      try {
+        const model = genAI.getGenerativeModel({ model: modelName, systemInstruction });
+        const chat = model.startChat({
+          history: safeHistory.map((h) => ({
+            role: h.role === 'assistant' ? 'model' : 'user',
+            parts: [{ text: h.content.slice(0, 2000) }],
+          })),
+        });
+        const result = await withTimeout(
+          chat.sendMessage(userMessage.slice(0, 2000)),
+          12000,
+          `Gemini ${modelName}`
+        );
+        const text = result.response.text()?.trim();
+        if (!text) throw new Error('Empty response returned by Gemini.');
+        return { reply: text, modelUsed: modelName };
+      } catch (err) {
+        lastErr = err;
+        const info = classifyAiError(err);
+        console.warn(`[AI Chat] Gemini model "${modelName}" failed (${info.status}): ${err.message}`);
+        if (!info.retryable) throw err;
+      }
+    }
+    throw lastErr;
+  }
+
+  if (OPENAI_API_KEY) {
+    const messages = [
+      { role: 'system', content: systemInstruction },
+      ...safeHistory.map((h) => ({
+        role: h.role === 'assistant' ? 'assistant' : 'user',
+        content: h.content.slice(0, 2000),
+      })),
+      { role: 'user', content: userMessage.slice(0, 2000) },
+    ];
+    const data = await fetchJsonWithTimeout(
+      'https://api.openai.com/v1/chat/completions',
+      {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${OPENAI_API_KEY}`,
+        },
+        body: JSON.stringify({
+          model: OPENAI_MODEL,
+          messages,
+          temperature: 0.4,
+        }),
+      },
+      20000
+    );
+    const text = data?.choices?.[0]?.message?.content?.trim() || '';
+    if (!text) throw new Error('Empty response returned by OpenAI.');
+    return { reply: text, modelUsed: OPENAI_MODEL };
+  }
+
+  throw new Error('No AI provider configured.');
+}
+
+async function generateAiVisionOcr({ prompt, mimeType, base64Data }) {
+  if (genAI) {
+    let lastErr = null;
+    for (const modelName of GEMINI_FALLBACK_MODELS) {
+      try {
+        const model = genAI.getGenerativeModel({ model: modelName });
+        const result = await withTimeout(
+          model.generateContent([
+            prompt,
+            {
+              inlineData: {
+                mimeType,
+                data: base64Data,
+              },
+            },
+          ]),
+          15000,
+          `Gemini Vision ${modelName}`
+        );
+        const text = result.response.text()?.trim();
+        if (!text) throw new Error('Empty vision response returned by Gemini.');
+        return text;
+      } catch (err) {
+        lastErr = err;
+        const info = classifyAiError(err);
+        console.warn(`[AI Vision] Gemini model "${modelName}" failed (${info.status}): ${err.message}`);
+        if (!info.retryable) throw err;
+      }
+    }
+    throw lastErr;
+  }
+
+  if (OPENAI_API_KEY) {
+    const data = await fetchJsonWithTimeout(
+      'https://api.openai.com/v1/chat/completions',
+      {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${OPENAI_API_KEY}`,
+        },
+        body: JSON.stringify({
+          model: OPENAI_MODEL,
+          messages: [
+            {
+              role: 'user',
+              content: [
+                { type: 'text', text: prompt },
+                {
+                  type: 'image_url',
+                  image_url: { url: `data:${mimeType};base64,${base64Data}` },
+                },
+              ],
+            },
+          ],
+          temperature: 0.1,
+        }),
+      },
+      25000
+    );
+    return data?.choices?.[0]?.message?.content?.trim() || '';
+  }
+
+  throw new Error('No AI vision provider configured.');
+}
 
 app.use(
   helmet({
@@ -232,8 +441,9 @@ app.get('/api/health', (_req, res) => {
     service: 'MediCare AI Secure Backend',
     timestamp: new Date().toISOString(),
     integrations: {
-      gemini: Boolean(GEMINI_API_KEY),
-      geminiModel: GEMINI_API_KEY ? GEMINI_MODEL : null,
+      gemini: AI_CONFIGURED,
+      aiProvider: AI_PROVIDER,
+      geminiModel: genAI ? GEMINI_MODEL : OPENAI_API_KEY ? OPENAI_MODEL : null,
       geminiKeyWarning: GEMINI_KEY_IS_URL
         ? 'GEMINI_API_KEY appears to be a URL instead of a secret API key.'
         : null,
@@ -409,7 +619,7 @@ app.post('/api/ai/health-assistant', async (req, res) => {
     return res.status(400).json({ error: 'Please enter a health question or concern.' });
   }
 
-  if (!genAI) {
+  if (!AI_CONFIGURED) {
     const isKn = language === 'kn';
     return res.json({
       configured: false,
@@ -435,25 +645,12 @@ Rules you MUST always follow:
 6. Clearly state warning signs (red flags) when urgent professional medical attention is necessary.
 7. Keep responses concise, well-formatted with bullet points, and easy to read.`;
 
-    const model = genAI.getGenerativeModel({ model: GEMINI_MODEL, systemInstruction });
-    const safeHistory = Array.isArray(history)
-      ? history
-          .slice(-8)
-          .filter((h) => h && typeof h.content === 'string' && h.content.trim())
-          .map((h) => ({
-            role: h.role === 'assistant' ? 'model' : 'user',
-            parts: [{ text: h.content.slice(0, 2000) }],
-          }))
-      : [];
-
-    const chat = model.startChat({ history: safeHistory });
-    const result = await chat.sendMessage(userMessage.slice(0, 2000));
-    res.json({ configured: true, reply: result.response.text() });
+    const { reply, modelUsed } = await generateAiChatReply({ systemInstruction, history, userMessage });
+    res.json({ configured: true, provider: AI_PROVIDER, model: modelUsed, reply });
   } catch (err) {
-    console.error('Gemini health assistant error:', err.message);
-    res.status(500).json({
-      error: 'Unable to reach Gemini AI right now. Verify GEMINI_API_KEY and network access on the server.',
-    });
+    const info = classifyAiError(err);
+    console.error(`[Health Assistant Error] (${info.status}):`, err.message);
+    res.status(info.status).json({ error: info.userMessage });
   }
 });
 
@@ -467,7 +664,7 @@ app.post('/api/ai/medicine-chat', async (req, res) => {
     return res.status(400).json({ error: 'Please enter a medicine question.' });
   }
 
-  if (!genAI) {
+  if (!AI_CONFIGURED) {
     const isKn = language === 'kn';
     return res.json({
       configured: false,
@@ -491,25 +688,12 @@ Rules you MUST always follow:
 4. Encourage checking the physical package insert, the verified Medicine Database module, and consulting a licensed pharmacist or doctor.
 5. Mention serious allergic or overdose red-flag warnings when relevant.`;
 
-    const model = genAI.getGenerativeModel({ model: GEMINI_MODEL, systemInstruction });
-    const safeHistory = Array.isArray(history)
-      ? history
-          .slice(-8)
-          .filter((h) => h && typeof h.content === 'string' && h.content.trim())
-          .map((h) => ({
-            role: h.role === 'assistant' ? 'model' : 'user',
-            parts: [{ text: h.content.slice(0, 2000) }],
-          }))
-      : [];
-
-    const chat = model.startChat({ history: safeHistory });
-    const result = await chat.sendMessage(userMessage.slice(0, 2000));
-    res.json({ configured: true, reply: result.response.text() });
+    const { reply, modelUsed } = await generateAiChatReply({ systemInstruction, history, userMessage });
+    res.json({ configured: true, provider: AI_PROVIDER, model: modelUsed, reply });
   } catch (err) {
-    console.error('Gemini medicine chat error:', err.message);
-    res.status(500).json({
-      error: 'Unable to reach Gemini AI right now. Verify GEMINI_API_KEY on the server.',
-    });
+    const info = classifyAiError(err);
+    console.error(`[Medicine Chatbot Error] (${info.status}):`, err.message);
+    res.status(info.status).json({ error: info.userMessage });
   }
 });
 
@@ -522,13 +706,13 @@ app.post('/api/ai/scan-medicine', async (req, res) => {
     return res.status(400).json({ error: 'An image is required for scanning.' });
   }
 
-  if (!genAI) {
+  if (!AI_CONFIGURED) {
     return res.json({
       configured: false,
       unverified: true,
       clarity: 'unclear',
       message:
-        'AI Vision scanning requires a valid `GEMINI_API_KEY` on the backend server. Configure it in `.env` or use the Manual Label Verification search below to check the text printed on your medicine package against OpenFDA.',
+        'AI Vision scanning requires a valid `GEMINI_API_KEY` or `OPENAI_API_KEY` on the backend server. Configure it in `.env` or use the Manual Label Verification search below to check the text printed on your medicine package against OpenFDA.',
       extracted: null,
       matches: [],
     });
@@ -537,7 +721,6 @@ app.post('/api/ai/scan-medicine', async (req, res) => {
   const base64Data = imageBase64.replace(/^data:image\/[a-zA-Z0-9+.-]+;base64,/, '');
 
   try {
-    const model = genAI.getGenerativeModel({ model: GEMINI_MODEL });
     const prompt = `You are a careful medicine packaging OCR reader for a healthcare safety app.
 Examine the provided image of a medicine box, blister strip, or bottle label.
 
@@ -557,17 +740,7 @@ STRICT SAFETY RULES:
   "rawVisibleText": ""
 }`;
 
-    const result = await model.generateContent([
-      prompt,
-      {
-        inlineData: {
-          mimeType,
-          data: base64Data,
-        },
-      },
-    ]);
-
-    const rawText = result.response.text().trim();
+    const rawText = await generateAiVisionOcr({ prompt, mimeType, base64Data });
     const jsonMatch = rawText.match(/\{[\s\S]*\}/);
     let parsed = {
       clarity: 'unclear',
@@ -638,10 +811,9 @@ STRICT SAFETY RULES:
       matches,
     });
   } catch (err) {
-    console.error('Gemini vision scan error:', err.message);
-    res.status(500).json({
-      error: 'Unable to analyze the image right now. Please retry or check your server GEMINI_API_KEY.',
-    });
+    const info = classifyAiError(err);
+    console.error(`[Vision Scan Error] (${info.status}):`, err.message);
+    res.status(info.status).json({ error: info.userMessage });
   }
 });
 
@@ -723,6 +895,15 @@ app.get('/api/maps/nearby', async (req, res) => {
     }
   }
 
+  const osmHeaders = {
+    'User-Agent': 'MediCareAI/1.0 (healthcare-assistant)',
+    Accept: 'application/json',
+  };
+
+  let places = [];
+  let osmSource = 'osm';
+
+  // 1) Try Overpass API with proper headers
   try {
     const amenityFilter =
       type === 'doctor'
@@ -731,19 +912,22 @@ app.get('/api/maps/nearby', async (req, res) => {
         ? `node["amenity"="pharmacy"](around:${radius},${lat},${lng});`
         : `node["amenity"="hospital"](around:${radius},${lat},${lng});way["amenity"="hospital"](around:${radius},${lat},${lng});`;
 
-    const overpassQuery = `[out:json][timeout:12];(${amenityFilter});out center 25;`;
+    const overpassQuery = `[out:json][timeout:8];(${amenityFilter});out center 25;`;
     const osmData = await fetchJsonWithTimeout(
       'https://overpass-api.de/api/interpreter',
       {
         method: 'POST',
-        headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+        headers: {
+          ...osmHeaders,
+          'Content-Type': 'application/x-www-form-urlencoded',
+        },
         body: `data=${encodeURIComponent(overpassQuery)}`,
       },
-      14000
+      8500
     );
 
     const seen = new Set();
-    let places = (osmData.elements || [])
+    places = (osmData.elements || [])
       .map((el) => {
         const pLat = el.lat ?? el.center?.lat;
         const pLng = el.lon ?? el.center?.lon;
@@ -778,29 +962,89 @@ app.get('/api/maps/nearby', async (req, res) => {
         };
       })
       .filter(Boolean);
-
-    if (specialty && specialty !== 'All') {
-      const s = specialty.toLowerCase();
-      const filtered = places.filter(
-        (p) =>
-          p.name.toLowerCase().includes(s) ||
-          (p.specialty && p.specialty.toLowerCase().includes(s))
-      );
-      if (filtered.length > 0) places = filtered;
-    }
-
-    places.sort((a, b) => a.distanceKm - b.distanceKm);
-    places = places.slice(0, 20);
-
-    const payload = { source: 'osm', total: places.length, places };
-    setCache(cacheKey, payload, 10 * 60 * 1000);
-    return res.json(payload);
   } catch (err) {
-    console.error('Overpass OSM lookup error:', err.message);
-    return res.status(502).json({
-      error: 'Unable to fetch nearby healthcare facilities right now. Please try again shortly.',
-    });
+    console.warn('Overpass OSM lookup failed, switching to Nominatim fallback:', err.message);
   }
+
+  // 2) Fallback to OpenStreetMap Nominatim bounded search if Overpass returned empty or failed
+  if (places.length === 0) {
+    try {
+      const latDelta = Math.max(radius / 111000, 0.04);
+      const lngDelta = Math.max(radius / (111000 * Math.max(Math.cos((lat * Math.PI) / 180), 0.2)), 0.04);
+      const viewbox = `${(lng - lngDelta).toFixed(5)},${(lat + latDelta).toFixed(5)},${(lng + lngDelta).toFixed(5)},${(lat - latDelta).toFixed(5)}`;
+
+      const queries =
+        type === 'doctor'
+          ? ['clinic', 'doctor']
+          : type === 'pharmacy'
+          ? ['pharmacy']
+          : ['hospital'];
+
+      const nomResults = [];
+      for (const q of queries) {
+        const searchTerm = specialty && specialty !== 'All' ? `${specialty} ${q}` : q;
+        const nomUrl = `https://nominatim.openstreetmap.org/search?q=${encodeURIComponent(
+          searchTerm
+        )}&format=json&addressdetails=1&extratags=1&viewbox=${encodeURIComponent(viewbox)}&bounded=1&limit=20`;
+        const rows = await fetchJsonWithTimeout(nomUrl, { headers: osmHeaders }, 8000);
+        if (Array.isArray(rows)) nomResults.push(...rows);
+      }
+
+      const seen = new Set();
+      places = nomResults
+        .map((item) => {
+          const pLat = Number(item.lat);
+          const pLng = Number(item.lon);
+          const name = item.name || item.display_name?.split(',')[0]?.trim() || '';
+          if (!name || !Number.isFinite(pLat) || !Number.isFinite(pLng)) return null;
+          const dist = Number(haversineKm(lat, lng, pLat, pLng).toFixed(2));
+          if (dist > radius / 1000 + 2) return null;
+          const key = `${name.toLowerCase()}-${pLat.toFixed(3)}-${pLng.toFixed(3)}`;
+          if (seen.has(key)) return null;
+          seen.add(key);
+
+          return {
+            id: `nom_${item.osm_type || 'n'}_${item.osm_id || key}`,
+            name,
+            type: item.type || type,
+            specialty: item.extratags?.['healthcare:speciality'] || '',
+            address: item.display_name || '',
+            lat: pLat,
+            lng: pLng,
+            distanceKm: dist,
+            phone: item.extratags?.phone || item.extratags?.['contact:phone'] || '',
+            website: item.extratags?.website || '',
+            openingHours: item.extratags?.opening_hours || '',
+            emergency: item.extratags?.emergency === 'yes' || type === 'hospital',
+            source: 'OpenStreetMap (Nominatim)',
+          };
+        })
+        .filter(Boolean);
+      osmSource = 'osm';
+    } catch (nomErr) {
+      console.error('Nominatim OSM lookup error:', nomErr.message);
+      return res.status(502).json({
+        error: 'Unable to fetch nearby healthcare facilities right now. Please try again shortly.',
+      });
+    }
+  }
+
+  if (specialty && specialty !== 'All') {
+    const s = specialty.toLowerCase();
+    const filtered = places.filter(
+      (p) =>
+        p.name.toLowerCase().includes(s) ||
+        (p.specialty && p.specialty.toLowerCase().includes(s))
+    );
+    if (filtered.length > 0) places = filtered;
+  }
+
+  places.sort((a, b) => a.distanceKm - b.distanceKm);
+  places = places.slice(0, 20);
+
+  const payload = { source: osmSource, total: places.length, places };
+  setCache(cacheKey, payload, 10 * 60 * 1000);
+  return res.json(payload);
 });
 
 // ---------------------------------------------------------------------------
